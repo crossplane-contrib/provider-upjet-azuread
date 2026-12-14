@@ -60,6 +60,7 @@ linters:
         - io/ioutil.ReadDir
         - io/ioutil.ReadAll
     goconst:
+      ignore-tests: true
       min-len: 3
       min-occurrences: 5
       ignore-string-values:
