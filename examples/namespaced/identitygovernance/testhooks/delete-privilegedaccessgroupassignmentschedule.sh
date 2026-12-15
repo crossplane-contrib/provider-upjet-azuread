@@ -37,5 +37,5 @@ set -aeuo pipefail
 # package-runtime created by github.com/crossplane/upjet/pkg/controller.(*terraformPluginSDKAsyncExternal).Delete in goroutine 1010
 # package-runtime 	github.com/crossplane/upjet@v1.5.1/pkg/controller/external_async_tfpluginsdk.go:215 +0x22c
 
-${KUBECTL} delete  privilegedaccessgroupassignmentschedule.identitygovernance.azuread.upbound.io -l testing.upbound.io/example-name=privilegedaccessgroupassignmentschedule
+${KUBECTL} delete  privilegedaccessgroupassignmentschedule.identitygovernance.azuread.m.upbound.io -n upbound-system -l testing.upbound.io/example-name=privilegedaccessgroupassignmentschedule
 

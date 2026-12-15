@@ -9,4 +9,4 @@ set -aeuo pipefail
 # one of its queried reference-property objects are not present." exception if member for
 # the group got deleted before the member resource. This is a workaround for this
 # problem to make automated tests to work.
-${KUBECTL} delete member.groups.azuread.upbound.io -l testing.upbound.io/example-name=example
+${KUBECTL} delete member.groups.azuread.m.upbound.io -n upbound-system -l testing.upbound.io/example-name=example
