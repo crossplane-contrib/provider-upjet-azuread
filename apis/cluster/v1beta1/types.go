@@ -12,6 +12,7 @@ import (
 )
 
 // A ProviderConfigSpec defines the desired state of a ProviderConfig.
+// +kubebuilder:validation:XValidation:rule="self.credentials.source != 'OIDCTokenRequest' || (has(self.clientID) && size(self.clientID) > 0 && has(self.tenantID) && size(self.tenantID) > 0)",message="clientID and tenantID must be set when credentials.source is 'OIDCTokenRequest'"
 type ProviderConfigSpec struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="!has(self.exponentialFailureRateLimiter) || !has(self.exponentialFailureRateLimiter.baseDelay) || has(self.exponentialFailureRateLimiter.maxDelay) || duration(self.exponentialFailureRateLimiter.baseDelay) <= duration('60s')",message="when maxDelay is omitted it defaults to 60s; baseDelay must be <= 60s"
@@ -24,13 +25,14 @@ type ProviderConfigSpec struct {
 	// when Credentials.Source is `InjectedIdentity`. If unset and
 	// Credentials.Source is `InjectedIdentity`, then a system-assigned
 	// managed identity is used.
-	// Required if Credentials.Source is OIDCTokenFile.
+	// Required if Credentials.Source is OIDCTokenFile, OIDCTokenRequest.
 	// +kubebuilder:validation:Optional
 	ClientID *string `json:"clientID,omitempty"`
 
 	// TenantID is the Azure AD tenant ID to be used.
 	// If unset, tenant ID from Credentials will be used.
-	// Required if Credentials.Source is InjectedIdentity, OIDCTokenFile.
+	// Required if Credentials.Source is InjectedIdentity, OIDCTokenFile,
+	// OIDCTokenRequest.
 	// +kubebuilder:validation:Optional
 	TenantID *string `json:"tenantID,omitempty"`
 
@@ -51,12 +53,62 @@ type ProviderConfigSpec struct {
 }
 
 // ProviderCredentials required to authenticate.
+// +kubebuilder:validation:XValidation:rule="(self.source == 'OIDCTokenRequest') == has(self.oidcTokenRequest)",message="oidcTokenRequest must be set if and only if source is 'OIDCTokenRequest'"
 type ProviderCredentials struct {
 	// Source of the provider credentials.
-	// +kubebuilder:validation:Enum=None;Secret;InjectedIdentity;Environment;Filesystem;UserAssignedManagedIdentity;SystemAssignedManagedIdentity;OIDCTokenFile;Upbound
+	// +kubebuilder:validation:Enum=None;Secret;InjectedIdentity;Environment;Filesystem;UserAssignedManagedIdentity;SystemAssignedManagedIdentity;OIDCTokenFile;OIDCTokenRequest;Upbound
 	Source xpv2.CredentialsSource `json:"source"`
 
 	xpv2.CommonCredentialSelectors `json:",inline"`
+
+	// OIDCTokenRequest configures authentication with an OIDC token that the
+	// provider requests on demand, instead of reading it from its own pod.
+	// The token is exchanged for the identity in clientID and tenantID through
+	// a federated identity credential.
+	// Only consulted when source is "OIDCTokenRequest".
+	// +optional
+	OIDCTokenRequest *OIDCTokenRequestOptions `json:"oidcTokenRequest,omitempty"`
+}
+
+// OIDCTokenRequestOptions defines the options for authenticating with an OIDC
+// token requested on demand.
+type OIDCTokenRequestOptions struct {
+	// TokenConfig is the configuration for the OIDC token.
+	TokenConfig OIDCTokenConfig `json:"tokenConfig"`
+}
+
+// OIDCTokenConfig is for configuring the source of the OIDC token.
+// +kubebuilder:validation:XValidation:rule="(self.source == 'ServiceAccount') == has(self.serviceAccountRef)",message="serviceAccountRef must be set if and only if source is 'ServiceAccount'"
+type OIDCTokenConfig struct {
+	// Source is the source of the OIDC token.
+	// +kubebuilder:validation:Enum=ServiceAccount
+	Source xpv2.CredentialsSource `json:"source"`
+
+	// ServiceAccountRef references a Kubernetes ServiceAccount whose token,
+	// obtained via the TokenRequest API, is used as the OIDC token.
+	// Only consulted when source is "ServiceAccount".
+	// +optional
+	ServiceAccountRef *ServiceAccountReference `json:"serviceAccountRef,omitempty"`
+}
+
+// ServiceAccountReference references a Kubernetes ServiceAccount whose token,
+// obtained via the TokenRequest API, is exchanged for a Microsoft Graph access
+// token through a federated identity credential.
+type ServiceAccountReference struct {
+	// Name of the ServiceAccount.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Namespace of the ServiceAccount.
+	// +kubebuilder:validation:MinLength=1
+	Namespace string `json:"namespace"`
+
+	// Audience is the intended audience of the requested ServiceAccount token.
+	// It must match the audience of the federated identity credential, and is
+	// "api://AzureADTokenExchange" by convention.
+	// +optional
+	// +kubebuilder:default="api://AzureADTokenExchange"
+	Audience string `json:"audience,omitempty"`
 }
 
 // A ProviderConfigStatus reflects the observed state of a ProviderConfig.

@@ -34,8 +34,11 @@ const (
 	errTrackUsage           = "cannot track ProviderConfig usage"
 	errExtractCredentials   = "cannot extract credentials"
 	errUnmarshalCredentials = "cannot unmarshal Azure credentials as JSON"
-	errTenantIDNotSet       = "tenant ID must be set in ProviderConfig when credential source is InjectedIdentity, OIDCTokenFile"
-	errClientIDNotSet       = "client ID must be set in ProviderConfig when credential source is OIDCTokenFile"
+	errTenantIDNotSet       = "tenant ID must be set in ProviderConfig when credential source is InjectedIdentity, OIDCTokenFile, OIDCTokenRequest"
+	errClientIDNotSet       = "client ID must be set in ProviderConfig when credential source is OIDCTokenFile, OIDCTokenRequest"
+	errTokenRequestNotSet   = "spec.credentials.oidcTokenRequest must be set in ProviderConfig when credential source is OIDCTokenRequest"
+	errFmtTokenSource       = "unsupported OIDC token source %q"
+	errGetOIDCToken         = "cannot get an OIDC token for the referenced ServiceAccount"
 	// Azure service principal credentials file JSON keys
 	keyAzureClientID       = "clientId"
 	keyAzureClientSecret   = "clientSecret"
@@ -55,6 +58,11 @@ const (
 	keyEnvironment              = "environment"
 	keyOidcTokenFilePath        = "oidc_token_file_path"
 	keyUseOIDC                  = "use_oidc"
+	keyClientSecretFilePath     = "client_secret_file_path"
+	keyClientCertPath           = "client_certificate_path"
+	keyClientIDFilePath         = "client_id_file_path"
+	keyUseAKSWorkloadIdentity   = "use_aks_workload_identity"
+	keyOidcToken                = "oidc_token"
 	// Terraform Provider configuration values
 	valTrue = "true"
 	// Default OidcTokenFilePath, used only if AZURE_FEDERATED_TOKEN_FILE is
@@ -74,6 +82,7 @@ var (
 	credentialsSourceUserAssignedManagedIdentity   xpv2.CredentialsSource = "UserAssignedManagedIdentity"
 	credentialsSourceSystemAssignedManagedIdentity xpv2.CredentialsSource = "SystemAssignedManagedIdentity"
 	credentialsSourceOIDCTokenFile                 xpv2.CredentialsSource = "OIDCTokenFile"
+	credentialsSourceOIDCTokenRequest              xpv2.CredentialsSource = "OIDCTokenRequest"
 	credentialsSourceUpbound                       xpv2.CredentialsSource = "Upbound"
 )
 
@@ -97,6 +106,7 @@ func graphServiceFromPath(path string) string {
 // configuration like provider credentials used to connect to cloud APIs in the
 // expected form of a Terraform provider.
 func TerraformSetupBuilder(tfProvider *schema.Provider) terraform.SetupFn { //nolint:gocyclo
+	serviceAccountTokens := newServiceAccountTokenCache()
 	return func(ctx context.Context, client client.Client, mg xpresource.Managed) (terraform.Setup, error) {
 		ps := terraform.Setup{}
 
@@ -114,6 +124,8 @@ func TerraformSetupBuilder(tfProvider *schema.Provider) terraform.SetupFn { //no
 			err = msiAuth(pcSpec, &ps)
 		case credentialsSourceOIDCTokenFile:
 			err = oidcAuth(pcSpec, &ps)
+		case credentialsSourceOIDCTokenRequest:
+			err = oidcTokenRequestAuth(ctx, pcSpec, &ps, client, serviceAccountTokens)
 		case credentialsSourceUpbound:
 			err = upboundAuth(pcSpec, &ps)
 		default:
@@ -221,6 +233,51 @@ func oidcAuth(pcSpec *namespacedv1beta1.ProviderConfigSpec, ps *terraform.Setup)
 	return nil
 }
 
+func oidcTokenRequestAuth(ctx context.Context, pcSpec *namespacedv1beta1.ProviderConfigSpec, ps *terraform.Setup, kube client.Client, tokens *serviceAccountTokenCache) error {
+	if pcSpec.TenantID == nil || len(*pcSpec.TenantID) == 0 {
+		return errors.New(errTenantIDNotSet)
+	}
+	if pcSpec.ClientID == nil || len(*pcSpec.ClientID) == 0 {
+		return errors.New(errClientIDNotSet)
+	}
+	token, err := requestOIDCToken(ctx, pcSpec.Credentials.OIDCTokenRequest, kube, tokens)
+	if err != nil {
+		return err
+	}
+	ps.Configuration[keyOidcToken] = token
+	ps.Configuration[keyTenantID] = *pcSpec.TenantID
+	ps.Configuration[keyClientID] = *pcSpec.ClientID
+	ps.Configuration[keyUseOIDC] = valTrue
+	ignoreAmbientCredentials(ps)
+	if pcSpec.Environment != nil {
+		ps.Configuration[keyEnvironment] = *pcSpec.Environment
+	}
+	return nil
+}
+
+func requestOIDCToken(ctx context.Context, opts *namespacedv1beta1.OIDCTokenRequestOptions, kube client.Client, tokens *serviceAccountTokenCache) (string, error) {
+	if opts == nil {
+		return "", errors.New(errTokenRequestNotSet)
+	}
+	if opts.TokenConfig.Source != tokenSourceServiceAccount {
+		return "", errors.Errorf(errFmtTokenSource, opts.TokenConfig.Source)
+	}
+	token, err := tokens.Token(ctx, kube, opts.TokenConfig.ServiceAccountRef)
+	return token, errors.Wrap(err, errGetOIDCToken)
+}
+
+// ignoreAmbientCredentials makes the configured OIDC token the only proof of
+// identity. The Terraform provider defaults these arguments from environment
+// variables of the provider pod. It prefers a client secret or certificate
+// over an OIDC token, and refuses a token or client ID that differs from the
+// one in a file it finds there, so they're all set explicitly.
+func ignoreAmbientCredentials(ps *terraform.Setup) {
+	for _, key := range []string{keyClientSecret, keyClientSecretFilePath, keyClientCert, keyClientCertPath, keyClientIDFilePath, keyOidcTokenFilePath} {
+		ps.Configuration[key] = ""
+	}
+	ps.Configuration[keyUseAKSWorkloadIdentity] = "false"
+}
+
 func upboundAuth(pcSpec *namespacedv1beta1.ProviderConfigSpec, ps *terraform.Setup) error {
 	if pcSpec.TenantID == nil || len(*pcSpec.TenantID) == 0 {
 		return errors.New(errTenantIDNotSet)
@@ -251,8 +308,19 @@ func legacyToModernProviderConfigSpec(pc *clusterv1beta1.ProviderConfig) (*names
 }
 
 func enrichLocalSecretRefs(pc *namespacedv1beta1.ProviderConfig, mg xpresource.Managed) {
-	if pc != nil && pc.Spec.Credentials.SecretRef != nil {
+	if pc == nil {
+		return
+	}
+	if pc.Spec.Credentials.SecretRef != nil {
 		pc.Spec.Credentials.SecretRef.Namespace = mg.GetNamespace()
+	}
+	// The namespaced ProviderConfig may only ever request tokens for
+	// ServiceAccounts in its own namespace, which is the namespace of the
+	// managed resource referencing it. The API rejects a user-supplied
+	// namespace, and overriding it here means that the boundary doesn't rest
+	// on the CRD validation alone.
+	if tr := pc.Spec.Credentials.OIDCTokenRequest; tr != nil && tr.TokenConfig.ServiceAccountRef != nil {
+		tr.TokenConfig.ServiceAccountRef.Namespace = mg.GetNamespace()
 	}
 }
 
